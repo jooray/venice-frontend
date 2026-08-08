@@ -1,52 +1,67 @@
 # AGENTS.md
 
 ## Project Snapshot
-- Project name: Venice API Studio.
-- Stack: static SPA with `index.html`, `src/app.js`, `src/styles.css`, `src/api.js`, `src/state.js`, `src/docs-data.js`.
-- Runtime model: browser-only ES modules, no backend, direct Venice API calls with a bearer key stored in localStorage.
-- Primary workflow: video generation. Secondary workspaces: image generation/editing, chat, model browser, local docs, settings.
+- Venice Studio: a static, installable (PWA) front-end for the Venice API.
+- Stack: plain ES modules, no build step, no dependencies, no backend. Served as files.
+- Primary workflow is **chat**. Image, video, models and docs are secondary workspaces.
+- The app talks directly to `https://api.venice.ai/api/v1` with a bearer key from
+  `localStorage`.
 
-## Specification And README Findings
-- `README.md` and `docs/specification.md` agree on the v1 scope: video quote/queue/retrieve/complete, image generate/edit/multi-edit/upscale/background remove, chat completions, model browser, docs, settings.
-- Explicitly excluded in v1: characters, billing, audio/TTS/transcription UI, backend proxy/secret vault, account management flows.
-- `docs/api-overview.md` confirms the main endpoints and Venice-specific chat parameters under `venice_parameters`.
-- Important product choices already encoded in the app: local API key storage, manual video cleanup, browser-side media-to-data-URL conversion, dynamic live catalog loading.
+## Architecture
+- `src/app.js` owns the shell: sidebar (nav + chat history), routing, catalogue loading,
+  toasts, and PWA wiring. It mounts two panes and shows one at a time.
+- `src/chat.js` is a long-lived view. It renders its DOM once and patches it — the
+  transcript uses keyed reconciliation over message ids, and streaming only rewrites the
+  active assistant bubble. **Do not switch this to full innerHTML re-render**: it would
+  drop composer focus, caret position and scroll on every token.
+- `src/studio.js` is the opposite: form-heavy views that re-render wholesale, which is
+  fine because they are not touched during streaming.
+- `src/state.js` persists to `localStorage` under `venice_studio_v2` and migrates the
+  old `venice_frontend_state_v1` key. It strips data URLs before writing and sheds old
+  chats on quota errors.
+- `src/blobstore.js` keeps image bytes in IndexedDB; state only stores `{id, name}`.
 
-## What Was Already Implemented
-- Live catalog loading from `/models`, `/models/traits`, `/models/compatibility_mapping`, and `/image/styles`.
-- Video workspace with quote, queue, polling, preview, download, cleanup, and local history.
-- Image workspace with generate, edit, multi-edit, upscale, background removal, previews, downloads, and local history.
-- Chat workspace with text prompt support, Venice-specific toggles, response history, and response inspector.
-- Models workspace with filtering and text search.
-- Docs workspace backed by `src/docs-data.js`.
-- Settings workspace for persistence, export, reset, and catalog refresh.
+## Venice API facts worth remembering
+- Assistant text arrives in `delta.content`; chain-of-thought arrives separately in
+  `delta.reasoning_content`.
+- The stream ends with a choices-less chunk carrying
+  `venice_parameters.web_search_citations`, then a usage chunk (needs
+  `stream_options.include_usage`).
+- Answers reference sources with markers like `^1,2,5` (sometimes closed: `^1,2,5^`).
+  `linkCitationMarkers` in `chat.js` turns those into links once citations land.
+- `enable_web_search` takes `'on' | 'off' | 'auto'` — a string, not a boolean.
+- Search and vision flags are only sent when `model_spec.capabilities` advertises
+  support; sending them otherwise gets the request rejected.
+- `/api_keys/rate_limits` returns account balances and works with a normal inference
+  key. `/billing/balance` needs an admin key and will 403.
 
-## What I Continued
-- Added chat image upload attachments in addition to pasted image URLs/data URLs.
-- Added input/state synchronization so video and image form defaults update when the selected model changes.
-- Added lightweight validation guards before calling video, image, and chat endpoints, to prevent avoidable bad requests.
-- Added a compact video capability summary panel so the selected model's expected inputs are clearer.
-- Wired the "Prefer stripped thinking by default" setting to the active chat form toggle.
+## PWA update contract
+- `version.json` holds the build id; `sw.js` embeds the same id in its cache name.
+- `deploy.sh` (gitignored) stamps both before rsync. A deploy that skips the stamp
+  leaves clients on the old cached build.
+- The service worker is network-first, so the cache is a fallback and never shadows a
+  fresh deploy.
 
-## Files Changed In This Pass
-- `src/app.js`: validation, model-sync helpers, chat attachment uploads/removal, video capability summary, settings-to-chat sync.
-- `src/state.js`: chat attachment arrays added to persisted form state.
-- `src/styles.css`: compact media grid styling for chat attachments.
+## Gotchas already hit
+- Component `display` rules beat the UA `[hidden]` rule; `styles.css` restates
+  `[hidden] { display: none !important }`. Removing it makes hidden elements reappear.
+- On mobile the sidebar is `position: fixed`, so it leaves the grid — the mobile media
+  query must give `.main` the only column or it collapses to zero width.
+- Popovers must be populated **before** being measured and positioned, or they are
+  placed against an empty box and hang off-screen.
+- `hydrateMedia()` clears the message node map after loading bytes, because user bubbles
+  are built once and would otherwise keep empty `<img>` slots after a reload.
 
 ## Verified
-- Read the local docs and implementation to reconstruct project state.
-- Confirmed live Venice catalog access with `$VENICE_API_KEY`.
-- Confirmed a basic chat completion works against the live API.
-- Checked that `src/app.js` still imports successfully in Node module mode.
+- Live streaming chat with web search and citations, against the real API.
+- Vision: attach an image, get a correct answer back.
+- Reload persistence: model, chat history and attached images all survive.
+- PWA: service worker activates, update check flips the Refresh pill.
+- Desktop and mobile layouts, all six views, no console errors.
 
-## Known Limitations / Likely Next Work
-- No automated test suite or package manifest is present in this repo.
-- Chat history stores responses, but there is no multi-turn conversation builder yet; each run is a single completion request.
-- The docs snapshot is embedded static data and may need occasional manual refresh.
-- Large uploaded media is still subject to payload-size limits because everything is sent from the browser as data URLs.
-
-## Operating Notes For Future Agents
-- Serve locally with `python3 -m http.server 8000` and open `http://localhost:8000`.
-- Use `$VENICE_API_KEY` for direct API checks with `curl` when validating live behavior.
-- Be careful not to remove unrelated local changes if the workspace becomes dirty later.
-- This directory currently does not appear to be a git repository, so commit-oriented workflows may not apply unless the project is reattached to git metadata.
+## Operating Notes
+- Serve with `python3 -m http.server 8000`.
+- `$VENICE_API_KEY` is available in the shell for `curl` checks.
+- The live spec is at `https://api.venice.ai/api/v1/swagger.yaml` (~577 KB) — parse it
+  rather than guessing parameter names.
+- `CLAUDE.md` and `deploy.sh` are gitignored and hold the deployment target.

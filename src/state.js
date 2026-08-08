@@ -1,28 +1,47 @@
-export const STORAGE_KEY = 'venice_frontend_state_v1';
+export const STORAGE_KEY = 'venice_studio_v2';
+const LEGACY_KEY = 'venice_frontend_state_v1';
 
 const DEFAULT_STATE = {
   apiKey: '',
   ui: {
-    activeView: 'video',
-    activeImageTool: 'generate',
-    activeModelsType: 'all',
-    modelsSearch: '',
+    activeView: 'chat',
+    sidebarOpen: false,
     activeChatId: '',
-    inspectorOpen: false,
-    chatImageUrlModalOpen: false,
-    chatImageUrlDraft: '',
-    activeChatSessionId: '',
+    activeImageTool: 'generate',
+    modelsType: 'all',
+    modelsSearch: '',
   },
   settings: {
-    persistKeyInLocalStorage: true,
+    persistKey: true,
     saveHistory: true,
     autoPollVideoJobs: true,
-    stripThinkingByDefault: true,
+    sendOnEnter: true,
+    showThinking: true,
+  },
+  chat: {
+    model: '',
+    systemPrompt: '',
+    draft: '',
+    // Attachments are {id, name} — the bytes live in IndexedDB, keyed by id.
+    attachments: [],
+    webSearch: true,
+    webScraping: true,
+    webCitations: true,
+    xSearch: false,
+    veniceSystemPrompt: true,
+    stripThinking: true,
+    disableThinking: false,
+    temperature: '',
+    topP: '',
+    seed: '',
+    maxCompletionTokens: '',
+    reasoningEffort: '',
+    rawJson: '',
   },
   history: {
-    videoJobs: [],
+    chats: [],
     imageRuns: [],
-    chatSessions: [],
+    videoJobs: [],
   },
   forms: {
     video: {
@@ -33,6 +52,7 @@ const DEFAULT_STATE = {
       duration: '',
       aspectRatio: '',
       resolution: '',
+      upscaleFactor: '',
       audio: true,
       imageSource: '',
       imageSourceName: '',
@@ -54,9 +74,11 @@ const DEFAULT_STATE = {
       stylePreset: '',
       format: 'webp',
       variants: '1',
+      quality: '',
       safeMode: true,
       hideWatermark: false,
       embedExifMetadata: false,
+      enhancePrompt: false,
       cfgScale: '',
       steps: '',
       seed: '',
@@ -101,26 +123,6 @@ const DEFAULT_STATE = {
       imageSourceName: '',
       rawJson: '',
     },
-    chat: {
-      model: '',
-      systemPrompt: '',
-      message: '',
-      temperature: '',
-      topP: '',
-      seed: '',
-      maxCompletionTokens: '1024',
-      reasoningEffort: '',
-      includeVeniceSystemPrompt: true,
-      stripThinking: true,
-      enableWebSearch: false,
-      enableWebScraping: false,
-      enableWebCitations: true,
-      disableThinking: false,
-      imageUrlsText: '',
-      imageAttachments: [],
-      imageAttachmentNames: [],
-      rawJson: '',
-    },
   },
 };
 
@@ -129,53 +131,67 @@ function isPlainObject(value) {
 }
 
 function mergeDefaults(base, incoming) {
-  if (Array.isArray(base)) {
-    return Array.isArray(incoming) ? incoming : base;
-  }
-  if (!isPlainObject(base)) {
-    return incoming === undefined ? base : incoming;
-  }
+  if (Array.isArray(base)) return Array.isArray(incoming) ? incoming : base;
+  if (!isPlainObject(base)) return incoming === undefined ? base : incoming;
 
   const result = { ...base };
   const source = isPlainObject(incoming) ? incoming : {};
   for (const key of Object.keys(source)) {
-    if (!(key in base)) {
-      result[key] = source[key];
-      continue;
-    }
-    result[key] = mergeDefaults(base[key], source[key]);
+    result[key] = key in base ? mergeDefaults(base[key], source[key]) : source[key];
   }
   return result;
 }
 
+// Data URLs are never written to localStorage — image bytes belong in IndexedDB.
+// Anything that slipped through is dropped so one pasted screenshot cannot blow
+// the whole 5 MB quota and take the chat history down with it.
 function sanitizeForStorage(value) {
   if (Array.isArray(value)) return value.map(sanitizeForStorage);
-
   if (isPlainObject(value)) {
     const output = {};
-    for (const [key, nested] of Object.entries(value)) {
-      output[key] = sanitizeForStorage(nested);
-    }
+    for (const [key, nested] of Object.entries(value)) output[key] = sanitizeForStorage(nested);
     return output;
   }
-
   if (typeof value === 'string') {
     if (value.startsWith('data:') && value.length > 256) return '';
     if (value.startsWith('blob:')) return '';
-    if (value.length > 20000) return value.slice(0, 20000);
+    if (value.length > 40000) return value.slice(0, 40000);
   }
-
   return value;
 }
 
 export function createDefaultState() {
-  return JSON.parse(JSON.stringify(DEFAULT_STATE));
+  return structuredClone(DEFAULT_STATE);
+}
+
+function migrateLegacy(next) {
+  try {
+    const raw = localStorage.getItem(LEGACY_KEY);
+    if (!raw) return next;
+    const legacy = JSON.parse(raw);
+    if (legacy.apiKey) next.apiKey = legacy.apiKey;
+    if (legacy.forms?.chat?.model) next.chat.model = legacy.forms.chat.model;
+    if (legacy.forms?.chat?.systemPrompt) next.chat.systemPrompt = legacy.forms.chat.systemPrompt;
+    if (legacy.forms) {
+      next.forms = mergeDefaults(next.forms, {
+        video: legacy.forms.video,
+        imageGenerate: legacy.forms.imageGenerate,
+        imageEdit: legacy.forms.imageEdit,
+        imageMultiEdit: legacy.forms.imageMultiEdit,
+        imageUpscale: legacy.forms.imageUpscale,
+        imageBackground: legacy.forms.imageBackground,
+      });
+    }
+  } catch {
+    // A corrupt legacy blob is not worth failing the boot over.
+  }
+  return next;
 }
 
 export function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createDefaultState();
+    if (!raw) return migrateLegacy(createDefaultState());
     return mergeDefaults(createDefaultState(), JSON.parse(raw));
   } catch {
     return createDefaultState();
@@ -184,16 +200,32 @@ export function loadState() {
 
 export function persistState(state) {
   const persisted = sanitizeForStorage({
-    apiKey: state.settings.persistKeyInLocalStorage ? state.apiKey : '',
+    apiKey: state.settings.persistKey ? state.apiKey : '',
     ui: state.ui,
     settings: state.settings,
+    chat: state.chat,
     history: state.settings.saveHistory
       ? state.history
-      : { videoJobs: [], imageRuns: [], chatSessions: [] },
+      : { chats: [], imageRuns: [], videoJobs: [] },
     forms: state.forms,
   });
 
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+  } catch {
+    // Out of quota: shed the oldest chats until it fits rather than losing everything.
+    const trimmed = { ...persisted, history: { ...persisted.history } };
+    while (trimmed.history.chats.length > 1) {
+      trimmed.history.chats = trimmed.history.chats.slice(0, Math.floor(trimmed.history.chats.length / 2));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+        state.history.chats = trimmed.history.chats;
+        return;
+      } catch {
+        // keep shedding
+      }
+    }
+  }
 }
 
 export function createId(prefix = 'item') {
@@ -201,27 +233,11 @@ export function createId(prefix = 'item') {
 }
 
 export function upsertHistoryItem(list, item, limit = 40) {
-  const next = [item, ...list.filter((entry) => entry.id !== item.id)];
-  return next.slice(0, limit);
+  return [item, ...list.filter((entry) => entry.id !== item.id)].slice(0, limit);
 }
 
 export function removeHistoryItem(list, id) {
   return list.filter((entry) => entry.id !== id);
-}
-
-export function setByPath(target, path, value) {
-  const parts = path.split('.');
-  let cursor = target;
-  for (let index = 0; index < parts.length - 1; index += 1) {
-    const key = parts[index];
-    if (!isPlainObject(cursor[key])) cursor[key] = {};
-    cursor = cursor[key];
-  }
-  cursor[parts[parts.length - 1]] = value;
-}
-
-export function getByPath(target, path) {
-  return path.split('.').reduce((acc, key) => acc?.[key], target);
 }
 
 export function fileToDataUrl(file) {
@@ -234,11 +250,9 @@ export function fileToDataUrl(file) {
 }
 
 export async function filesToDataUrls(fileList) {
-  const files = Array.from(fileList || []);
   const results = [];
-  for (const file of files) {
-    const dataUrl = await fileToDataUrl(file);
-    results.push({ name: file.name, dataUrl });
+  for (const file of Array.from(fileList || [])) {
+    results.push({ name: file.name, dataUrl: await fileToDataUrl(file) });
   }
   return results;
 }
@@ -264,14 +278,17 @@ export function formatDateTime(value) {
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
 }
 
-export function formatRelativeDuration(ms) {
-  if (!Number.isFinite(ms)) return '—';
-  if (ms < 1000) return `${ms} ms`;
-  const seconds = Math.round(ms / 100) / 10;
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainder = Math.round(seconds % 60);
-  return `${minutes}m ${remainder}s`;
+export function formatDayGroup(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Earlier';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const days = Math.floor((startOfToday - new Date(date.getFullYear(), date.getMonth(), date.getDate())) / 86400000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return 'Previous 7 days';
+  if (days < 30) return 'Previous 30 days';
+  return 'Older';
 }
 
 export function truncate(value, max = 120) {

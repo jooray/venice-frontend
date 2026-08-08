@@ -2,7 +2,8 @@ const BASE_URL = 'https://api.venice.ai/api/v1';
 
 function buildApiError(response, payload, contentType) {
   const message =
-    payload?.error ||
+    payload?.error?.message ||
+    (typeof payload?.error === 'string' ? payload.error : '') ||
     payload?.message ||
     payload?.detail ||
     `Request failed (${response.status})`;
@@ -16,9 +17,7 @@ function buildApiError(response, payload, contentType) {
 export function formatApiError(error) {
   if (!error) return 'Unknown error';
   const lines = [error.message || 'Unknown error'];
-  if (error.payload?.suggested_prompt) {
-    lines.push(`Suggested prompt: ${error.payload.suggested_prompt}`);
-  }
+  if (error.payload?.suggested_prompt) lines.push(`Suggested prompt: ${error.payload.suggested_prompt}`);
   if (error.payload?.details) {
     try {
       lines.push(`Details: ${JSON.stringify(error.payload.details)}`);
@@ -26,9 +25,7 @@ export function formatApiError(error) {
       lines.push('Details were returned but could not be formatted.');
     }
   }
-  if (error.status) {
-    lines.push(`HTTP ${error.status}`);
-  }
+  if (error.status) lines.push(`HTTP ${error.status}`);
   return lines.join(' · ');
 }
 
@@ -47,9 +44,7 @@ export function imageItemToDataUrl(item, fallbackMime = 'image/png') {
 export function base64ToBlobUrl(base64, mime = 'image/png') {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
   return URL.createObjectURL(new Blob([bytes], { type: mime }));
 }
 
@@ -62,20 +57,12 @@ export class VeniceApi {
     const headers = new Headers(extraHeaders);
     const apiKey = this.getApiKey?.()?.trim();
     if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`);
-    if (hasBody && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
-    }
+    if (hasBody && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     return headers;
   }
 
   async request(path, options = {}) {
-    const {
-      method = 'GET',
-      query,
-      body,
-      headers = {},
-      signal,
-    } = options;
+    const { method = 'GET', query, body, headers = {}, signal } = options;
 
     const url = new URL(`${BASE_URL}${path}`);
     if (query) {
@@ -85,39 +72,23 @@ export class VeniceApi {
       });
     }
 
-    const hasJsonBody = body !== undefined && !(body instanceof FormData) && typeof body !== 'string';
+    const isRawBody = body instanceof FormData || typeof body === 'string';
     const response = await fetch(url, {
       method,
-      headers: this.buildHeaders(headers, body !== undefined && !(body instanceof FormData) && !headers['Content-Type']),
+      headers: this.buildHeaders(headers, body !== undefined && !isRawBody),
       signal,
-      body:
-        body === undefined
-          ? undefined
-          : body instanceof FormData || typeof body === 'string'
-            ? body
-            : JSON.stringify(body),
+      body: body === undefined ? undefined : isRawBody ? body : JSON.stringify(body),
     });
 
     const contentType = response.headers.get('content-type') || '';
-    let payload;
+    const payload =
+      contentType.includes('application/json') || contentType.includes('+json')
+        ? await response.json().catch(() => ({}))
+        : await response.blob();
 
-    if (contentType.includes('application/json') || contentType.includes('+json')) {
-      payload = await response.json().catch(() => ({}));
-    } else {
-      payload = await response.blob();
-    }
+    if (!response.ok) throw buildApiError(response, payload, contentType);
 
-    if (!response.ok) {
-      throw buildApiError(response, payload, contentType);
-    }
-
-    return {
-      data: payload,
-      headers: response.headers,
-      response,
-      contentType,
-      hasJsonBody,
-    };
+    return { data: payload, headers: response.headers, response, contentType };
   }
 
   getModels(type = 'all') {
@@ -134,6 +105,15 @@ export class VeniceApi {
 
   getImageStyles() {
     return this.request('/image/styles');
+  }
+
+  // Works with a normal inference key and carries the account balances.
+  getRateLimits() {
+    return this.request('/api_keys/rate_limits');
+  }
+
+  getCharacters() {
+    return this.request('/characters');
   }
 
   quoteVideo(payload) {
@@ -172,14 +152,19 @@ export class VeniceApi {
     return this.request('/image/background-remove', { method: 'POST', body: payload, signal: options.signal });
   }
 
-  createChatCompletion(payload) {
-    return this.request('/chat/completions', { method: 'POST', body: payload });
+  createChatCompletion(payload, options = {}) {
+    return this.request('/chat/completions', { method: 'POST', body: payload, signal: options.signal });
   }
 
+  /**
+   * Streams a chat completion. Venice sends assistant text in `delta.content`,
+   * chain-of-thought in `delta.reasoning_content`, and closes with a
+   * choices-less chunk carrying `venice_parameters.web_search_citations` plus a
+   * usage chunk, so all four are surfaced to the caller separately.
+   */
   async streamChatCompletion(payload, options = {}) {
     const { signal, onChunk } = options;
-    const url = new URL(`${BASE_URL}/chat/completions`);
-    const response = await fetch(url, {
+    const response = await fetch(`${BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: this.buildHeaders({}, true),
       signal,
@@ -188,13 +173,11 @@ export class VeniceApi {
 
     const contentType = response.headers.get('content-type') || '';
     if (!response.ok) {
-      let payloadError = {};
-      if (contentType.includes('application/json') || contentType.includes('+json')) {
-        payloadError = await response.json().catch(() => ({}));
-      } else {
-        payloadError = { error: await response.text().catch(() => 'Streaming request failed.') };
-      }
-      throw buildApiError(response, payloadError, contentType);
+      const errorPayload =
+        contentType.includes('application/json') || contentType.includes('+json')
+          ? await response.json().catch(() => ({}))
+          : { error: await response.text().catch(() => 'Streaming request failed.') };
+      throw buildApiError(response, errorPayload, contentType);
     }
 
     const reader = response.body?.getReader();
@@ -211,19 +194,20 @@ export class VeniceApi {
       while (separatorIndex !== -1) {
         const rawEvent = buffer.slice(0, separatorIndex);
         buffer = buffer.slice(separatorIndex + 2);
-        const dataLines = rawEvent
-          .split('\n')
-          .filter((line) => line.startsWith('data:'))
-          .map((line) => line.slice(5).trim());
 
-        for (const line of dataLines) {
-          if (!line) continue;
-          if (line === '[DONE]') {
-            return { response, contentType, lastChunk };
+        for (const line of rawEvent.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data) continue;
+          if (data === '[DONE]') return { response, contentType, lastChunk };
+          let chunk;
+          try {
+            chunk = JSON.parse(data);
+          } catch {
+            continue;
           }
-          const chunk = JSON.parse(line);
           lastChunk = chunk;
-          if (onChunk) onChunk(chunk);
+          onChunk?.(chunk);
         }
 
         separatorIndex = buffer.indexOf('\n\n');
