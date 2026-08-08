@@ -1,6 +1,6 @@
 import { VeniceApi, formatApiError } from './api.js';
 import { loadState, persistState, createDefaultState, removeHistoryItem, formatDayGroup, truncate } from './state.js';
-import { catalog, textModels, firstAvailableModel, hasModel } from './catalog.js';
+import { catalog, textModels, firstAvailableModel, hasModel, capabilities } from './catalog.js';
 import { escapeHtml } from './markdown.js';
 import { createChatView } from './chat.js';
 import { createStudio } from './studio.js';
@@ -9,6 +9,7 @@ import { pruneImages } from './blobstore.js';
 
 const NAV = [
   { id: 'chat', label: 'Chat', icon: '<path d="M21 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>' },
+  { id: 'agent', label: 'Agent', icon: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4M9 13h.01M15 13h.01M9 16.5c1.8 1 4.2 1 6 0"/>' },
   { id: 'image', label: 'Image', icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-6 6"/>' },
   { id: 'video', label: 'Video', icon: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>' },
   { id: 'models', label: 'Models', icon: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>' },
@@ -31,11 +32,28 @@ const ui = {
 };
 
 let chatView = null;
+let agentView = null;
 let studio = null;
 const refs = {};
 
 function save() {
   persistState(state);
+}
+
+function isConversationView() {
+  return state.ui.activeView === 'chat' || state.ui.activeView === 'agent';
+}
+
+function activeConversation() {
+  return state.ui.activeView === 'agent' ? agentView : chatView;
+}
+
+function conversationSessions() {
+  return state.ui.activeView === 'agent' ? state.history.agentChats : state.history.chats;
+}
+
+function activeConversationId() {
+  return state.ui.activeView === 'agent' ? state.ui.activeAgentId : state.ui.activeChatId;
 }
 
 function setStatus(kind, text) {
@@ -78,7 +96,7 @@ function shellMarkup() {
           ).join('')}
         </nav>
         <div class="chats-head">
-          <span>Chats</span>
+          <span data-ref="chatsHead">Chats</span>
           <button class="text-btn" data-ref="newChatSidebar">New</button>
         </div>
         <div class="chat-list" data-ref="chatList"></div>
@@ -129,9 +147,11 @@ function mountShell() {
   // transcript or the composer's draft.
   refs.chatContainer = document.createElement('div');
   refs.chatContainer.className = 'view-pane';
+  refs.agentContainer = document.createElement('div');
+  refs.agentContainer.className = 'view-pane';
   refs.studioContainer = document.createElement('div');
   refs.studioContainer.className = 'view-pane studio-pane';
-  refs.view.append(refs.chatContainer, refs.studioContainer);
+  refs.view.append(refs.chatContainer, refs.agentContainer, refs.studioContainer);
 
   document.addEventListener('keydown', (event) => {
     const meta = event.metaKey || event.ctrlKey;
@@ -158,11 +178,13 @@ function navigate(view) {
   if (window.matchMedia('(max-width: 900px)').matches) setSidebar(false);
   renderView();
   renderNav();
+  // Chat and Agent keep separate histories, so the list follows the active tab.
+  renderChatList();
 }
 
 function startNewChat() {
-  if (state.ui.activeView !== 'chat') navigate('chat');
-  chatView.newChat();
+  if (!isConversationView()) navigate('chat');
+  activeConversation().newChat();
   renderChatList();
 }
 
@@ -172,17 +194,18 @@ function renderNav() {
   });
   // Studio pages carry their own heading, so the top bar stays empty there.
   refs.topTitle.textContent = '';
-  refs.newChatTop.hidden = state.ui.activeView !== 'chat';
+  refs.newChatTop.hidden = !isConversationView();
 }
 
 function renderView() {
-  const isChat = state.ui.activeView === 'chat';
-  refs.chatContainer.hidden = !isChat;
-  refs.studioContainer.hidden = isChat;
-  refs.view.classList.toggle('is-chat', isChat);
-  if (isChat) {
-    chatView.update();
-    chatView.focusComposer();
+  const view = state.ui.activeView;
+  refs.chatContainer.hidden = view !== 'chat';
+  refs.agentContainer.hidden = view !== 'agent';
+  refs.studioContainer.hidden = isConversationView();
+  if (isConversationView()) {
+    const active = activeConversation();
+    active.update();
+    active.focusComposer();
   } else {
     studio.render();
   }
@@ -191,9 +214,11 @@ function renderView() {
 /* -------------------------------------------------------------- chat list */
 
 function renderChatList() {
-  const chats = state.history.chats;
+  const chats = conversationSessions();
+  const activeId = activeConversationId();
+  refs.chatsHead.textContent = state.ui.activeView === 'agent' ? 'Agent runs' : 'Chats';
   if (!chats.length) {
-    refs.chatList.innerHTML = '<p class="sidebar-empty">No chats yet.</p>';
+    refs.chatList.innerHTML = `<p class="sidebar-empty">No ${state.ui.activeView === 'agent' ? 'agent runs' : 'chats'} yet.</p>`;
     return;
   }
 
@@ -212,7 +237,7 @@ function renderChatList() {
         ${items
           .map(
             (chat) => `
-          <div class="chat-row ${chat.id === state.ui.activeChatId ? 'active' : ''}" data-chat="${chat.id}">
+          <div class="chat-row ${chat.id === activeId ? 'active' : ''}" data-chat="${chat.id}">
             <button class="chat-open" data-chat-open="${chat.id}" title="${escapeHtml(chat.title || 'Chat')}">${escapeHtml(truncate(chat.title || 'New chat', 34))}</button>
             <button class="chat-delete" data-chat-delete="${chat.id}" title="Delete chat" aria-label="Delete chat">${ICON.trash}</button>
           </div>`
@@ -224,8 +249,8 @@ function renderChatList() {
 
   refs.chatList.querySelectorAll('[data-chat-open]').forEach((button) => {
     button.addEventListener('click', async () => {
-      if (state.ui.activeView !== 'chat') navigate('chat');
-      await chatView.openChat(button.dataset.chatOpen);
+      if (!isConversationView()) navigate('chat');
+      await activeConversation().openChat(button.dataset.chatOpen);
       renderChatList();
       if (window.matchMedia('(max-width: 900px)').matches) setSidebar(false);
     });
@@ -235,10 +260,12 @@ function renderChatList() {
     button.addEventListener('click', (event) => {
       event.stopPropagation();
       const id = button.dataset.chatDelete;
-      state.history.chats = removeHistoryItem(state.history.chats, id);
-      if (state.ui.activeChatId === id) {
-        state.ui.activeChatId = '';
-        chatView.newChat();
+      if (state.ui.activeView === 'agent') {
+        state.history.agentChats = removeHistoryItem(state.history.agentChats, id);
+        if (state.ui.activeAgentId === id) agentView.newChat();
+      } else {
+        state.history.chats = removeHistoryItem(state.history.chats, id);
+        if (state.ui.activeChatId === id) chatView.newChat();
       }
       save();
       renderChatList();
@@ -316,11 +343,15 @@ async function refreshCatalog() {
 function ensureChatModel() {
   const models = textModels();
   if (!models.length) return;
-  if (hasModel(models, state.chat.model)) return;
-  state.chat.model =
-    catalog.traits.default ||
-    catalog.traits.most_intelligent ||
-    firstAvailableModel(models);
+  const fallback = catalog.traits.default || catalog.traits.most_intelligent || firstAvailableModel(models);
+  if (!hasModel(models, state.chat.model)) state.chat.model = fallback;
+  // The agent needs a model that can actually call tools.
+  if (!hasModel(models, state.agent.model) || !capabilities(state.agent.model).supportsFunctionCalling) {
+    state.agent.model =
+      (catalog.traits.function_calling_default && hasModel(models, catalog.traits.function_calling_default)
+        ? catalog.traits.function_calling_default
+        : models.find((model) => model.model_spec?.capabilities?.supportsFunctionCalling)?.id) || fallback;
+  }
 }
 
 function resetState() {
@@ -345,15 +376,15 @@ async function reportVersion(node) {
 async function init() {
   mountShell();
 
-  chatView = createChatView({
+  const conversationCtx = {
     state,
     api,
     save,
     setStatus,
-    onSessionsChanged: () => {
-      renderChatList();
-    },
-  });
+    onSessionsChanged: () => renderChatList(),
+  };
+  chatView = createChatView({ ...conversationCtx, mode: 'chat' });
+  agentView = createChatView({ ...conversationCtx, mode: 'agent' });
 
   studio = createStudio({
     state,
@@ -376,6 +407,7 @@ async function init() {
   });
 
   chatView.mount(refs.chatContainer);
+  agentView.mount(refs.agentContainer);
   studio.mount(refs.studioContainer);
 
   renderNav();
@@ -385,7 +417,9 @@ async function init() {
   renderStatus();
 
   await chatView.hydrateMedia();
+  await agentView.hydrateMedia();
   chatView.update();
+  agentView.update();
 
   initPwa({
     onUpdate: () => {
@@ -405,6 +439,14 @@ async function init() {
   state.chat.attachments.forEach((item) => keep.add(item.id));
   state.history.chats.forEach((chat) => {
     chat.messages.forEach((message) => (message.imageRefs || []).forEach((id) => keep.add(id)));
+  });
+  state.history.imageRuns.forEach((run) => (run.imageRefs || []).forEach((id) => keep.add(id)));
+  state.agent.attachments.forEach((item) => keep.add(item.id));
+  state.history.agentChats.forEach((chat) => {
+    chat.messages.forEach((message) => {
+      (message.imageRefs || []).forEach((id) => keep.add(id));
+      (message.steps || []).forEach((step) => (step.imageRefs || []).forEach((id) => keep.add(id)));
+    });
   });
   pruneImages([...keep]);
 }

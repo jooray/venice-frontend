@@ -14,6 +14,11 @@
   transcript uses keyed reconciliation over message ids, and streaming only rewrites the
   active assistant bubble. **Do not switch this to full innerHTML re-render**: it would
   drop composer focus, caret position and scroll on every token.
+- `src/chat.js` serves both the Chat and Agent tabs via a `mode` option; the agent adds
+  a tool loop on top of the same transcript, composer and model picker.
+- `src/tools.js` holds the agent tool schemas and their executors. Tool results carry
+  `{text, summary, imageRefs?, sources?, videoJob?}` — `text` goes back to the model,
+  the rest is for the UI.
 - `src/studio.js` is the opposite: form-heavy views that re-render wholesale, which is
   fine because they are not touched during streaming.
 - `src/state.js` persists to `localStorage` under `venice_studio_v2` and migrates the
@@ -42,6 +47,16 @@
 - The service worker is network-first, so the cache is a fallback and never shadows a
   fresh deploy.
 
+## Agent loop
+- Rounds are capped at `MAX_TOOL_ROUNDS` (8) and tool text fed back is capped at
+  `MAX_TOOL_TEXT` (6000 chars) so a long scrape cannot eat the context window.
+- The exact API trail (assistant `tool_calls` + `role: 'tool'` results) is stored on the
+  message as `apiTrail` and replayed verbatim on later turns. Reconstructing it from
+  rendered text would break multi-turn tool use.
+- Tool-call arguments can stream split across chunks; accumulate by `index`.
+- `generate_video` returns immediately and the UI polls the queue, so a three-minute
+  render never blocks the loop.
+
 ## Gotchas already hit
 - Component `display` rules beat the UA `[hidden]` rule; `styles.css` restates
   `[hidden] { display: none !important }`. Removing it makes hidden elements reappear.
@@ -51,6 +66,11 @@
   placed against an empty box and hang off-screen.
 - `hydrateMedia()` clears the message node map after loading bytes, because user bubbles
   are built once and would otherwise keep empty `<img>` slots after a reload.
+- Generated images must go to IndexedDB, not `blob:` URLs on the run: `sanitizeForStorage`
+  strips `blob:` before writing, which previously left broken previews and dead Download
+  buttons after a reload. Runs store `imageRefs` only.
+- `navigate()` has to call `renderChatList()` — Chat and Agent keep separate histories
+  and the sidebar would otherwise show the previous tab's sessions.
 
 ## Verified
 - Live streaming chat with web search and citations, against the real API.

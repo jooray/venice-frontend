@@ -1,4 +1,4 @@
-import { formatApiError, imageItemToDataUrl, base64ToBlobUrl } from './api.js';
+import { formatApiError, imageItemToDataUrl } from './api.js';
 import {
   createId,
   upsertHistoryItem,
@@ -9,6 +9,7 @@ import {
   truncate,
 } from './state.js';
 import { escapeHtml } from './markdown.js';
+import { putImage, getImages, deleteImages } from './blobstore.js';
 import {
   catalog,
   modelsByType,
@@ -30,6 +31,9 @@ const IMAGE_TOOLS = {
   upscale: 'Upscale',
   background: 'Remove background',
 };
+
+// Generated image bytes, keyed by the ids stored on each run.
+const imageCache = new Map();
 
 const MODEL_TYPES = ['all', 'text', 'image', 'inpaint', 'video', 'upscale', 'music', 'tts', 'asr', 'embedding'];
 
@@ -291,6 +295,15 @@ export function createStudio(ctx) {
 
   /* ------------------------------------------------------------- image ops */
 
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
   function imageMime(format) {
     if (format === 'jpg' || format === 'jpeg') return 'image/jpeg';
     if (format === 'webp') return 'image/webp';
@@ -303,17 +316,18 @@ export function createStudio(ctx) {
    * for the next request. Only the runs list re-renders on completion — a full
    * re-render would wipe out whatever the user is typing.
    */
-  function startImageRun({ kind, model, prompt, call, parse }) {
+  function startImageRun({ kind, model, prompt, format, call, parse }) {
     const run = {
       id: createId('image'),
       kind,
       model,
       prompt,
+      format: format || 'png',
       createdAt: new Date().toISOString(),
       status: 'running',
-      images: [],
+      // Only ids are persisted; the bytes live in IndexedDB.
+      imageRefs: [],
       error: '',
-      response: null,
     };
     state.history.imageRuns = upsertHistoryItem(state.history.imageRuns, run, 50);
 
@@ -325,8 +339,17 @@ export function createStudio(ctx) {
     (async () => {
       try {
         const result = await call(controller.signal);
-        Object.assign(run, parse(result), { status: 'done' });
-        setStatus('success', `${kind === 'generate' ? 'Generated' : 'Finished'} ${run.images.length || 1} image(s).`);
+        const dataUrls = await parse(result);
+        const refs = [];
+        for (const dataUrl of dataUrls) {
+          const id = createId('img');
+          imageCache.set(id, dataUrl);
+          await putImage(id, dataUrl);
+          refs.push(id);
+        }
+        run.imageRefs = refs;
+        run.status = 'done';
+        setStatus('success', `${kind === 'generate' ? 'Generated' : 'Finished'} ${refs.length} image(s).`);
       } catch (error) {
         if (error?.name === 'AbortError') {
           run.status = 'stopped';
@@ -379,19 +402,12 @@ export function createStudio(ctx) {
       kind: 'generate',
       model: payload.model,
       prompt: payload.prompt,
+      format: payload.format,
       call: (signal) => api.generateImage(payload, { signal }),
-      parse: (result) => {
+      parse: async (result) => {
         const mime = imageMime(payload.format);
         const items = result.data.data || result.data.images || [];
-        return {
-          images: items
-            .map((item) => {
-              if (typeof item === 'string' && !/^(data:|https?:)/.test(item)) return base64ToBlobUrl(item, mime);
-              return imageItemToDataUrl(item, mime);
-            })
-            .filter(Boolean),
-          response: { timing: result.data.timing, request: result.data.request },
-        };
+        return items.map((item) => imageItemToDataUrl(item, mime)).filter(Boolean);
       },
     });
   }
@@ -407,11 +423,9 @@ export function createStudio(ctx) {
       kind,
       model: payload.modelId || kind,
       prompt: payload.prompt || payload.enhancePrompt || '',
+      format: 'png',
       call: (signal) => callApi(payload, { signal }),
-      parse: (result) => ({
-        images: [URL.createObjectURL(result.data)],
-        response: { contentType: result.contentType, size: result.data.size },
-      }),
+      parse: async (result) => [await blobToDataUrl(result.data)],
     });
   }
 
@@ -902,40 +916,34 @@ export function createStudio(ctx) {
     return state.history.imageRuns
       .map((run) => {
         const running = run.status === 'running';
-        const chip =
-          running
-            ? '<span class="chip warn">running</span>'
-            : run.status === 'error'
-              ? '<span class="chip bad">failed</span>'
-              : run.status === 'stopped'
-                ? '<span class="chip">stopped</span>'
-                : '';
+        const urls = (run.imageRefs || []).map((id) => imageCache.get(id)).filter(Boolean);
+        const lost = !running && !urls.length && !run.error && run.status !== 'stopped';
         return `
-          <article class="history-row" data-run="${run.id}">
-            <div class="row between">
-              <strong>${escapeHtml(run.kind)} · ${escapeHtml(run.model)}</strong>
-              <span class="row">${chip}<span class="muted tiny">${escapeHtml(formatDateTime(run.createdAt))}</span></span>
+          <article class="run" data-run="${run.id}">
+            <div class="run-head">
+              <span class="run-title">${escapeHtml(run.kind)} · ${escapeHtml(run.model)}</span>
+              ${running ? `<span class="run-live"><span class="dots"><i></i><i></i><i></i></span><span data-elapsed="${run.createdAt}">${elapsedLabel(run.createdAt)}</span></span>` : ''}
+              ${run.status === 'error' ? '<span class="chip bad">failed</span>' : ''}
+              ${run.status === 'stopped' ? '<span class="chip">stopped</span>' : ''}
+              <span class="run-spacer"></span>
+              <span class="muted tiny">${escapeHtml(formatDateTime(run.createdAt))}</span>
+              ${running ? `<button class="link-btn" data-action="stop-image" data-id="${run.id}">Stop</button>` : ''}
+              <button class="link-btn danger" data-action="remove-image" data-id="${run.id}">Remove</button>
             </div>
-            ${run.prompt ? `<p class="muted small">${escapeHtml(truncate(run.prompt, 120))}</p>` : ''}
-            ${running
-              ? `<div class="run-pending"><span class="dots"><i></i><i></i><i></i></span><span>Generating… <span data-elapsed="${run.createdAt}">${elapsedLabel(run.createdAt)}</span></span></div>`
-              : ''}
+            ${run.prompt ? `<p class="run-prompt">${escapeHtml(truncate(run.prompt, 140))}</p>` : ''}
             ${run.error ? `<p class="message-error">${escapeHtml(run.error)}</p>` : ''}
-            ${run.images?.length
-              ? `<div class="image-grid">${run.images
+            ${lost ? '<p class="muted tiny">Images were cleared from local storage.</p>' : ''}
+            ${urls.length
+              ? `<div class="thumbs">${urls
                   .map(
-                    (url, index) =>
-                      `<figure><img src="${url}" alt="Result ${index + 1}" /><button class="btn small" data-action="download-image" data-id="${run.id}:${index}">Download</button></figure>`
+                    (url, index) => `
+                      <figure class="thumb">
+                        <a href="${url}" target="_blank" rel="noreferrer noopener"><img src="${url}" alt="Result ${index + 1}" loading="lazy" /></a>
+                        <button class="thumb-dl" data-action="download-image" data-id="${run.id}:${index}" title="Download">Download</button>
+                      </figure>`
                   )
                   .join('')}</div>`
               : ''}
-            ${!running && !run.images?.length && !run.error && run.status !== 'stopped'
-              ? '<p class="muted tiny">Preview expired — re-run to regenerate.</p>'
-              : ''}
-            <div class="row">
-              ${running ? `<button class="btn small danger" data-action="stop-image" data-id="${run.id}">Stop</button>` : ''}
-              <button class="btn small danger" data-action="remove-image" data-id="${run.id}">Remove</button>
-            </div>
           </article>`;
       })
       .join('');
@@ -1105,16 +1113,24 @@ export function createStudio(ctx) {
       case 'stop-image':
         runtime.imageAborts.get(id)?.abort();
         return undefined;
-      case 'remove-image':
+      case 'remove-image': {
         runtime.imageAborts.get(id)?.abort();
+        const run = state.history.imageRuns.find((entry) => entry.id === id);
+        if (run?.imageRefs?.length) {
+          run.imageRefs.forEach((ref) => imageCache.delete(ref));
+          deleteImages(run.imageRefs);
+        }
         state.history.imageRuns = removeHistoryItem(state.history.imageRuns, id);
         save();
         return renderImageRuns();
+      }
       case 'download-image': {
         const [runId, index] = id.split(':');
         const run = state.history.imageRuns.find((entry) => entry.id === runId);
-        const url = run?.images?.[Number(index)];
-        if (url) triggerDownload(url, `${run.kind}-${Number(index) + 1}.png`);
+        const url = imageCache.get(run?.imageRefs?.[Number(index)]);
+        if (!url) return setStatus('warning', 'That image is no longer stored locally.');
+        const extension = run.format === 'jpeg' ? 'jpg' : run.format || 'png';
+        triggerDownload(url, `venice-${run.kind}-${Number(index) + 1}.${extension}`);
         return undefined;
       }
       case 'export-state':
@@ -1152,10 +1168,21 @@ export function createStudio(ctx) {
     syncElapsedTicker();
   }
 
+  async function hydrateImages() {
+    const missing = state.history.imageRuns
+      .flatMap((run) => run.imageRefs || [])
+      .filter((id) => !imageCache.has(id));
+    if (!missing.length) return;
+    const found = await getImages(missing);
+    Object.entries(found).forEach(([id, value]) => imageCache.set(id, value));
+    renderImageRuns();
+  }
+
   function mount(container) {
     root = container;
     render();
+    hydrateImages();
   }
 
-  return { mount, render, applyCatalogDefaults, runtime };
+  return { mount, render, applyCatalogDefaults, hydrateImages, runtime };
 }

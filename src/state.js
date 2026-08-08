@@ -7,6 +7,7 @@ const DEFAULT_STATE = {
     activeView: 'chat',
     sidebarOpen: false,
     activeChatId: '',
+    activeAgentId: '',
     activeImageTool: 'generate',
     modelsType: 'all',
     modelsSearch: '',
@@ -38,8 +39,29 @@ const DEFAULT_STATE = {
     reasoningEffort: '',
     rawJson: '',
   },
+  agent: {
+    model: '',
+    systemPrompt: '',
+    draft: '',
+    // Attachments are {id, name} — the bytes live in IndexedDB, keyed by id.
+    attachments: [],
+    webSearch: false,
+    webScraping: true,
+    webCitations: true,
+    xSearch: false,
+    veniceSystemPrompt: true,
+    stripThinking: true,
+    disableThinking: false,
+    temperature: '',
+    topP: '',
+    seed: '',
+    maxCompletionTokens: '',
+    reasoningEffort: '',
+    rawJson: '',
+  },
   history: {
     chats: [],
+    agentChats: [],
     imageRuns: [],
     videoJobs: [],
   },
@@ -206,7 +228,7 @@ export function persistState(state) {
     chat: state.chat,
     history: state.settings.saveHistory
       ? state.history
-      : { chats: [], imageRuns: [], videoJobs: [] },
+      : { chats: [], agentChats: [], imageRuns: [], videoJobs: [] },
     forms: state.forms,
   });
 

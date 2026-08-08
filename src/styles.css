@@ -510,6 +510,101 @@ pre {
   40% { opacity: 1; transform: translateY(-3px); }
 }
 
+/* ------------------------------------------------------------ agent steps */
+
+.steps {
+  display: grid;
+  gap: 6px;
+}
+.step {
+  display: grid;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.step.failed {
+  border-color: rgba(226, 87, 108, 0.3);
+}
+.step-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.85rem;
+}
+.step-icon {
+  width: 15px;
+  display: grid;
+  place-items: center;
+  color: var(--good);
+  font-size: 0.8rem;
+}
+.step.failed .step-icon {
+  color: var(--bad);
+}
+.step-label {
+  color: var(--text);
+}
+.step-summary {
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.step-sources a {
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  text-decoration: none;
+}
+.step-sources a:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.step-video {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.step-video video {
+  width: 100%;
+  max-width: 460px;
+  border-radius: 10px;
+  background: #000;
+}
+.step-waiting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.step-waiting .dots {
+  padding: 0;
+}
+
+.spin {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  border-top-color: var(--accent-hot);
+  animation: spin 700ms linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .thinking-box,
 .citations-box {
   border: 1px solid var(--line);
@@ -1201,19 +1296,102 @@ pre {
   background: #000;
 }
 
-.run-pending {
+.run {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.run:first-of-type {
+  border-top: 0;
+  padding-top: 4px;
+}
+.run-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
-  color: var(--muted);
-  font-size: 0.88rem;
+  gap: 8px;
+  flex-wrap: wrap;
 }
-.run-pending .dots {
+.run-title {
+  font-size: 0.88rem;
+  font-weight: 500;
+}
+.run-spacer {
+  flex: 1;
+}
+.run-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  color: var(--warn);
+}
+.run-live .dots {
   padding: 0;
+}
+.run-live .dots i {
+  background: var(--warn);
+}
+.run-prompt {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 0.78rem;
+  padding: 2px 5px;
+  border-radius: 6px;
+}
+.link-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+}
+.link-btn.danger:hover {
+  color: var(--bad);
+}
+
+.thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.thumb {
+  position: relative;
+  margin: 0;
+  width: 128px;
+}
+.thumb img {
+  width: 128px;
+  height: 128px;
+  object-fit: cover;
+  display: block;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #000;
+}
+.thumb-dl {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(12, 9, 8, 0.82);
+  color: var(--text);
+  font-size: 0.72rem;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.thumb:hover .thumb-dl {
+  opacity: 1;
 }
 
 .image-grid {

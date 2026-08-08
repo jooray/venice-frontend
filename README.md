@@ -9,6 +9,9 @@ requests go straight to `api.venice.ai`.
 - **Chat** — streaming completions with live web search, inline source citations, a
   collapsible reasoning panel, image attachments, and a searchable picker over every
   text model in the catalogue.
+- **Agent** — a tool-using loop that runs entirely in your browser: it searches the web,
+  reads pages, generates and edits images, and queues video, showing each step as it
+  goes. Generated media plays inline with download buttons.
 - **Image** — generate, edit, multi-edit, upscale, remove background.
 - **Video** — quote, queue, poll, preview, download, clean up.
 - **Models** — browse the live catalogue with capabilities and pricing.
@@ -37,13 +40,32 @@ build id, so a deploy always wins over the cache. The app polls `version.json` a
 a Refresh pill when a new build appears — you never need to hard-refresh. Serve `sw.js`,
 `index.html` and `version.json` with `Cache-Control: no-cache`.
 
+## Agent tools
+
+The Agent tab hands the model a set of functions and executes the calls locally against
+Venice's own endpoints — there is no agent backend.
+
+| Tool | What it does |
+| --- | --- |
+| `web_search` | Live web results via `/augment/search` |
+| `fetch_url` | Reads a page as Markdown via `/augment/scrape` |
+| `generate_image` | Text to image, shown inline with a download button |
+| `edit_image` | Edits the most recent image in the conversation |
+| `upscale_image` | 2x or 4x upscale of the most recent image |
+| `generate_video` | Queues a clip and plays it inline once it renders |
+| `list_models` | Reads the loaded catalogue; costs nothing |
+
+The agent needs a model that supports function calling — 95 of the 105 text models do,
+and one is selected automatically.
+
 ## Files
 
 | Path | Purpose |
 | --- | --- |
 | `index.html` | App shell and PWA metadata |
 | `src/app.js` | Shell, sidebar, routing, catalogue loading |
-| `src/chat.js` | Chat view — streaming, composer, model picker |
+| `src/chat.js` | Chat and Agent views — streaming, tool loop, composer, model picker |
+| `src/tools.js` | Agent tool schemas and their in-browser executors |
 | `src/studio.js` | Image, video, models, docs and settings views |
 | `src/api.js` | Venice API client |
 | `src/state.js` | Persisted state and helpers |

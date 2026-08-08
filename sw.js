@@ -15,6 +15,7 @@ const PRECACHE = [
   './src/studio.js',
   './src/markdown.js',
   './src/blobstore.js',
+  './src/tools.js',
   './src/pwa.js',
   './src/docs-data.js',
   './icons/favicon.svg',

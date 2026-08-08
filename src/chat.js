@@ -3,6 +3,7 @@ import { createId, fileToDataUrl, truncate } from './state.js';
 import { getImages, putImage, deleteImages } from './blobstore.js';
 import { renderMarkdown, escapeHtml } from './markdown.js';
 import { catalog, modelName, capabilities, rankedTextModels, contextLabel, priceLabel, traitLabelsFor } from './catalog.js';
+import { TOOL_SCHEMAS, TOOL_LABELS, executeTool, toolImageCache } from './tools.js';
 
 const ICONS = {
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
@@ -17,9 +18,18 @@ const ICONS = {
 
 // Bytes for attachments and history images, so a re-render never hits IndexedDB.
 const mediaCache = new Map();
+// queueId -> object URL for finished agent videos.
+const videoCache = new Map();
+const runtimeVideoPolls = new Map();
+
+const MAX_TOOL_ROUNDS = 8;
+// Tool output fed back to the model is capped so a long scrape cannot fill
+// localStorage or eat the whole context window on the next round.
+const MAX_TOOL_TEXT = 6000;
 
 export function createChatView(ctx) {
   const { state, api, save, setStatus } = ctx;
+  const isAgent = ctx.mode === 'agent';
 
   let root = null;
   const refs = {};
@@ -31,11 +41,28 @@ export function createChatView(ctx) {
   let pendingFrame = null;
 
   function chatState() {
-    return state.chat;
+    return isAgent ? state.agent : state.chat;
+  }
+
+  function sessions() {
+    return isAgent ? state.history.agentChats : state.history.chats;
+  }
+
+  function activeId() {
+    return isAgent ? state.ui.activeAgentId : state.ui.activeChatId;
+  }
+
+  function setActiveId(id) {
+    if (isAgent) state.ui.activeAgentId = id;
+    else state.ui.activeChatId = id;
   }
 
   function activeSession() {
-    return state.history.chats.find((entry) => entry.id === state.ui.activeChatId) || null;
+    return sessions().find((entry) => entry.id === activeId()) || null;
+  }
+
+  function imageFor(id) {
+    return mediaCache.get(id) || toolImageCache.get(id);
   }
 
   /* ---------------------------------------------------------------- shell */
@@ -50,8 +77,10 @@ export function createChatView(ctx) {
         <div class="composer-dock" data-ref="dock">
           <div class="composer-inner">
             <div class="greeting" data-ref="greeting">
-              <h1>What can I help with?</h1>
-              <p>Private inference through the Venice API. Nothing is logged on their side.</p>
+              <h1>${isAgent ? 'What should I work on?' : 'What can I help with?'}</h1>
+              <p>${isAgent
+                ? 'I can search the web, read pages, and generate images and video. Every tool runs in this browser against the Venice API.'
+                : 'Private inference through the Venice API. Nothing is logged on their side.'}</p>
             </div>
             <div class="composer" data-ref="composer">
               <div class="attachments" data-ref="attachments" hidden></div>
@@ -59,7 +88,7 @@ export function createChatView(ctx) {
                 class="composer-input"
                 data-ref="input"
                 rows="1"
-                placeholder="Ask Venice anything…"
+                placeholder="${isAgent ? 'Give me a task…' : 'Ask Venice anything…'}"
                 spellcheck="true"
               ></textarea>
               <div class="composer-bar">
@@ -415,7 +444,7 @@ export function createChatView(ctx) {
   function messageMarkup(message) {
     if (message.role === 'user') {
       const images = (message.imageRefs || [])
-        .map((id) => mediaCache.get(id))
+        .map((id) => imageFor(id))
         .filter(Boolean)
         .map((src) => `<img src="${src}" alt="Attached image" />`)
         .join('');
@@ -428,6 +457,7 @@ export function createChatView(ctx) {
 
     return `
       <div class="assistant-message">
+        <div class="steps" data-part="steps" hidden></div>
         <div class="thinking" data-part="thinking" hidden></div>
         <div class="answer markdown" data-part="answer"></div>
         <div class="citations" data-part="citations" hidden></div>
@@ -470,6 +500,85 @@ export function createChatView(ctx) {
             .join('')}
         </ol>
       </details>`;
+  }
+
+  function stepMediaMarkup(step) {
+    const images = (step.imageRefs || [])
+      .map((ref) => imageFor(ref))
+      .filter(Boolean)
+      .map(
+        (url, index) => `
+          <figure class="thumb">
+            <a href="${url}" target="_blank" rel="noreferrer noopener"><img src="${url}" alt="Generated image ${index + 1}" loading="lazy" /></a>
+            <button class="thumb-dl" data-download-image="${step.imageRefs[index]}">Download</button>
+          </figure>`
+      )
+      .join('');
+
+    let video = '';
+    if (step.videoJob) {
+      const url = videoCache.get(step.videoJob.queueId);
+      video = url
+        ? `<div class="step-video"><video src="${url}" controls playsinline></video>
+             <button class="btn small" data-download-video="${escapeHtml(step.videoJob.queueId)}">Download video</button></div>`
+        : `<div class="step-waiting"><span class="dots"><i></i><i></i><i></i></span> Rendering video — this takes a few minutes.</div>`;
+    }
+
+    return (images ? `<div class="thumbs">${images}</div>` : '') + video;
+  }
+
+  function renderSteps(node, message) {
+    const steps = message.steps || [];
+    node.hidden = steps.length === 0;
+    if (!steps.length) return;
+
+    node.innerHTML = steps
+      .map((step) => {
+        const label = TOOL_LABELS[step.name] || step.name;
+        const icon = step.status === 'running' ? '<span class="spin"></span>' : step.isError ? '✕' : '✓';
+        const sources = (step.sources || [])
+          .slice(0, 5)
+          .map(
+            (source) =>
+              `<a href="${escapeHtml(source.url)}" target="_blank" rel="noreferrer noopener">${escapeHtml(
+                (source.title || source.url).slice(0, 70)
+              )}</a>`
+          )
+          .join('');
+        return `
+          <div class="step ${step.status} ${step.isError ? 'failed' : ''}">
+            <div class="step-head">
+              <span class="step-icon">${icon}</span>
+              <span class="step-label">${escapeHtml(label)}</span>
+              ${step.summary ? `<span class="step-summary">${escapeHtml(step.summary)}</span>` : ''}
+            </div>
+            ${sources ? `<div class="step-sources">${sources}</div>` : ''}
+            ${stepMediaMarkup(step)}
+          </div>`;
+      })
+      .join('');
+
+    node.querySelectorAll('[data-download-image]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const url = imageFor(button.dataset.downloadImage);
+        if (url) downloadUrl(url, `venice-image-${Date.now()}.webp`);
+      });
+    });
+    node.querySelectorAll('[data-download-video]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const url = videoCache.get(button.dataset.downloadVideo);
+        if (url) downloadUrl(url, `venice-video-${button.dataset.downloadVideo}.mp4`);
+      });
+    });
+  }
+
+  function downloadUrl(url, filename) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
   }
 
   function renderFooter(node, message) {
@@ -535,10 +644,11 @@ export function createChatView(ctx) {
       wireCodeCopy(answer);
     }
     answer.classList.toggle('streaming', Boolean(message.streaming));
-    if (message.streaming && !message.content && !message.reasoning) {
+    if (message.streaming && !message.content && !message.reasoning && !message.steps?.length) {
       answer.innerHTML = '<span class="dots"><i></i><i></i><i></i></span>';
       answer.dataset.html = '';
     }
+    renderSteps(node.querySelector('[data-part="steps"]'), message);
     renderThinking(node.querySelector('[data-part="thinking"]'), message);
     renderCitations(node.querySelector('[data-part="citations"]'), message);
     renderFooter(node.querySelector('[data-part="footer"]'), message);
@@ -628,13 +738,19 @@ export function createChatView(ctx) {
         messages.push({ role: 'user', content });
         return;
       }
+      // An agent turn replays as its real API trail: the assistant's tool_calls
+      // followed by each tool result, exactly as the model produced them.
+      if (message.apiTrail?.length) {
+        messages.push(...message.apiTrail);
+        return;
+      }
       if (message.content && !message.error) messages.push({ role: 'assistant', content: message.content });
     });
 
     return messages;
   }
 
-  function buildPayload(session, upToIndex) {
+  function buildPayload(session, upToIndex, trail = []) {
     const chat = chatState();
     const caps = capabilities(chat.model);
     const veniceParameters = {
@@ -655,10 +771,15 @@ export function createChatView(ctx) {
 
     const payload = {
       model: chat.model,
-      messages: buildApiMessages(session, upToIndex),
+      messages: [...buildApiMessages(session, upToIndex), ...trail],
       venice_parameters: veniceParameters,
       stream_options: { include_usage: true },
     };
+
+    if (isAgent) {
+      payload.tools = TOOL_SCHEMAS;
+      payload.parallel_tool_calls = false;
+    }
 
     if (chat.maxCompletionTokens !== '') payload.max_completion_tokens = Number(chat.maxCompletionTokens);
     if (chat.temperature !== '') payload.temperature = Number(chat.temperature);
@@ -688,8 +809,8 @@ export function createChatView(ctx) {
       updatedAt: new Date().toISOString(),
       messages: [],
     };
-    state.history.chats.unshift(session);
-    state.ui.activeChatId = session.id;
+    sessions().unshift(session);
+    setActiveId(session.id);
     return session;
   }
 
@@ -742,21 +863,61 @@ export function createChatView(ctx) {
     await runCompletion(session);
   }
 
-  async function runCompletion(session) {
-    const chat = chatState();
-    const assistant = {
+  function newAssistantMessage() {
+    return {
       id: createId('msg'),
       role: 'assistant',
       content: '',
       reasoning: '',
       citations: [],
+      steps: [],
+      apiTrail: null,
       usage: null,
-      model: chat.model,
+      model: chatState().model,
       finishReason: '',
       error: '',
       streaming: true,
       createdAt: new Date().toISOString(),
     };
+  }
+
+  /** Streams one model turn, accumulating text, reasoning and tool calls. */
+  async function streamTurn(payload, assistant, signal) {
+    const toolCalls = new Map();
+    let finish = '';
+
+    await api.streamChatCompletion(payload, {
+      signal,
+      onChunk(chunk) {
+        const choice = chunk.choices?.[0];
+        const delta = choice?.delta || {};
+        if (delta.content) assistant.content += delta.content;
+        if (delta.reasoning_content) assistant.reasoning += delta.reasoning_content;
+
+        // Arguments can arrive split across chunks, so accumulate by index.
+        (delta.tool_calls || []).forEach((call) => {
+          const index = call.index ?? 0;
+          const current = toolCalls.get(index) || { id: '', type: 'function', function: { name: '', arguments: '' } };
+          if (call.id) current.id = call.id;
+          if (call.function?.name) current.function.name = call.function.name;
+          if (call.function?.arguments) current.function.arguments += call.function.arguments;
+          toolCalls.set(index, current);
+        });
+
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        if (chunk.usage) assistant.usage = chunk.usage;
+        const citations = chunk.venice_parameters?.web_search_citations;
+        if (Array.isArray(citations) && citations.length) assistant.citations = citations;
+
+        scheduleUpdate();
+      },
+    });
+
+    return { toolCalls: [...toolCalls.values()].filter((call) => call.function.name), finish };
+  }
+
+  async function runCompletion(session) {
+    const assistant = newAssistantMessage();
 
     let payload;
     try {
@@ -777,31 +938,18 @@ export function createChatView(ctx) {
     scrollToBottom(true);
 
     try {
-      await api.streamChatCompletion(payload, {
-        signal: abortController.signal,
-        onChunk(chunk) {
-          const delta = chunk.choices?.[0]?.delta || {};
-          if (delta.content) assistant.content += delta.content;
-          if (delta.reasoning_content) assistant.reasoning += delta.reasoning_content;
-
-          const finish = chunk.choices?.[0]?.finish_reason;
-          if (finish) assistant.finishReason = finish;
-          if (chunk.usage) assistant.usage = chunk.usage;
-
-          const citations = chunk.venice_parameters?.web_search_citations;
-          if (Array.isArray(citations) && citations.length) assistant.citations = citations;
-
-          scheduleUpdate();
-        },
-      });
-      assistant.streaming = false;
-      if (!assistant.content && !assistant.error) {
-        assistant.error = 'The model returned an empty response.';
+      if (!isAgent) {
+        const { finish } = await streamTurn(payload, assistant, abortController.signal);
+        assistant.finishReason = finish || 'stop';
+        if (!assistant.content) assistant.error = 'The model returned an empty response.';
+      } else {
+        await runAgentLoop(session, assistant);
       }
+      assistant.streaming = false;
     } catch (error) {
       assistant.streaming = false;
       if (error?.name === 'AbortError') {
-        if (!assistant.content) assistant.error = 'Stopped.';
+        if (!assistant.content && !assistant.steps.length) assistant.error = 'Stopped.';
       } else {
         assistant.error = formatApiError(error);
         setStatus('error', assistant.error);
@@ -818,6 +966,114 @@ export function createChatView(ctx) {
     }
   }
 
+  /**
+   * Reason → call a tool → observe → repeat, all in this browser. The trail of
+   * assistant tool_calls and tool results is kept so follow-up turns replay the
+   * conversation exactly as the model produced it.
+   */
+  async function runAgentLoop(session, assistant) {
+    const trail = [];
+    const signal = abortController.signal;
+
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      const payload = buildPayload(session, session.messages.length - 1, trail);
+      const { toolCalls, finish } = await streamTurn(payload, assistant, signal);
+
+      if (!toolCalls.length) {
+        assistant.finishReason = finish || 'stop';
+        if (!assistant.content) assistant.error = 'The model returned an empty response.';
+        break;
+      }
+
+      trail.push({ role: 'assistant', content: assistant.content || null, tool_calls: toolCalls });
+
+      for (const call of toolCalls) {
+        let args = {};
+        try {
+          args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
+        } catch {
+          args = {};
+        }
+
+        const step = {
+          id: createId('step'),
+          name: call.function.name,
+          args,
+          status: 'running',
+          summary: '',
+          isError: false,
+        };
+        assistant.steps.push(step);
+        renderTranscript();
+        scrollToBottom();
+
+        const result = await executeTool(call.function.name, args, {
+          api,
+          state,
+          session,
+          signal,
+          save,
+        });
+
+        Object.assign(step, {
+          status: 'done',
+          summary: result.summary || '',
+          isError: Boolean(result.isError),
+          imageRefs: result.imageRefs,
+          sources: result.sources,
+          videoJob: result.videoJob,
+        });
+        if (result.videoJob) watchVideoJob(step, result.videoJob);
+
+        trail.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: String(result.text || '').slice(0, MAX_TOOL_TEXT),
+        });
+
+        save();
+        renderTranscript();
+        scrollToBottom();
+      }
+
+      // Text from this round has been folded into the trail; start the next
+      // round's prose fresh so rounds do not run together.
+      if (assistant.content) assistant.content = '';
+      if (round === MAX_TOOL_ROUNDS - 1) {
+        assistant.error = 'Stopped after the maximum number of tool steps.';
+      }
+    }
+
+    assistant.apiTrail = trail;
+  }
+
+  /** Polls a queued video until it renders, then plays it inline. */
+  function watchVideoJob(step, job) {
+    if (videoCache.has(job.queueId) || runtimeVideoPolls.has(job.queueId)) return;
+
+    const startedAt = Date.now();
+    const tick = async () => {
+      // Give up after 20 minutes; the Video tab still has the job.
+      if (Date.now() - startedAt > 20 * 60 * 1000) {
+        runtimeVideoPolls.delete(job.queueId);
+        return;
+      }
+      try {
+        const result = await api.retrieveVideo({ model: job.model, queue_id: job.queueId });
+        if ((result.contentType || '').includes('application/json')) {
+          runtimeVideoPolls.set(job.queueId, setTimeout(tick, 10000));
+          return;
+        }
+        videoCache.set(job.queueId, URL.createObjectURL(result.data));
+        runtimeVideoPolls.delete(job.queueId);
+        renderTranscript();
+      } catch {
+        runtimeVideoPolls.set(job.queueId, setTimeout(tick, 15000));
+      }
+    };
+    runtimeVideoPolls.set(job.queueId, setTimeout(tick, 8000));
+  }
+
   function stop() {
     abortController?.abort();
   }
@@ -826,7 +1082,7 @@ export function createChatView(ctx) {
 
   function newChat() {
     if (streaming) stop();
-    state.ui.activeChatId = '';
+    setActiveId('');
     chatState().draft = '';
     chatState().attachments = [];
     save();
@@ -840,25 +1096,38 @@ export function createChatView(ctx) {
 
   async function openChat(id) {
     if (streaming) stop();
-    state.ui.activeChatId = id;
+    setActiveId(id);
     save();
     await hydrateMedia();
     update();
   }
 
-  // Pulls the image bytes for whatever the current session references.
+  // Pulls the image bytes for whatever the current session references, and
+  // resumes polling for any video that was still rendering when we last closed.
   async function hydrateMedia() {
     const ids = new Set();
     (chatState().attachments || []).forEach((item) => ids.add(item.id));
     (activeSession()?.messages || []).forEach((message) => {
       (message.imageRefs || []).forEach((id) => ids.add(id));
+      (message.steps || []).forEach((step) => {
+        (step.imageRefs || []).forEach((id) => ids.add(id));
+        // Only chase recent jobs; older ones have been cleaned up server-side.
+        const age = Date.now() - new Date(message.createdAt).getTime();
+        if (step.videoJob && !videoCache.has(step.videoJob.queueId) && age < 60 * 60 * 1000) {
+          watchVideoJob(step, step.videoJob);
+        }
+      });
     });
-    const missing = [...ids].filter((id) => !mediaCache.has(id));
+
+    const missing = [...ids].filter((id) => !imageFor(id));
     if (!missing.length) return;
 
     const found = await getImages(missing);
     if (!Object.keys(found).length) return;
-    Object.entries(found).forEach(([id, value]) => mediaCache.set(id, value));
+    Object.entries(found).forEach(([id, value]) => {
+      mediaCache.set(id, value);
+      toolImageCache.set(id, value);
+    });
 
     // User bubbles are built once and never patched, so a transcript rendered
     // before the bytes arrived is holding empty <img> slots. Force a rebuild.
