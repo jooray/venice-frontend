@@ -1,6 +1,6 @@
 import { formatApiError } from './api.js';
 import { createId, fileToDataUrl, truncate } from './state.js';
-import { getImages, putImage, deleteImages } from './blobstore.js';
+import { getImages, putImage, deleteImages, putTrail, getTrails } from './blobstore.js';
 import { renderMarkdown, escapeHtml } from './markdown.js';
 import { catalog, modelName, capabilities, rankedTextModels, contextLabel, priceLabel, traitLabelsFor } from './catalog.js';
 import { TOOL_SCHEMAS, TOOL_LABELS, executeTool, toolImageCache } from './tools.js';
@@ -20,6 +20,9 @@ const ICONS = {
 const mediaCache = new Map();
 // queueId -> object URL for finished agent videos.
 const videoCache = new Map();
+// messageId -> the agent's API trail. Kept in memory because buildApiMessages
+// is synchronous; the durable copy lives in IndexedDB.
+const trailCache = new Map();
 const runtimeVideoPolls = new Map();
 
 const MAX_TOOL_ROUNDS = 8;
@@ -740,8 +743,10 @@ export function createChatView(ctx) {
       }
       // An agent turn replays as its real API trail: the assistant's tool_calls
       // followed by each tool result, exactly as the model produced them.
-      if (message.apiTrail?.length) {
-        messages.push(...message.apiTrail);
+      // `apiTrail` is the pre-IndexedDB format and is still honoured.
+      const trail = trailCache.get(message.id) || message.apiTrail;
+      if (trail?.length) {
+        messages.push(...trail);
         return;
       }
       if (message.content && !message.error) messages.push({ role: 'assistant', content: message.content });
@@ -871,7 +876,7 @@ export function createChatView(ctx) {
       reasoning: '',
       citations: [],
       steps: [],
-      apiTrail: null,
+      hasTrail: false,
       usage: null,
       model: chatState().model,
       finishReason: '',
@@ -1044,7 +1049,12 @@ export function createChatView(ctx) {
       }
     }
 
-    assistant.apiTrail = trail;
+    // Trails are far too big for localStorage once a page has been scraped.
+    if (trail.length) {
+      trailCache.set(assistant.id, trail);
+      assistant.hasTrail = true;
+      await putTrail(assistant.id, trail);
+    }
   }
 
   /** Polls a queued video until it renders, then plays it inline. */
@@ -1118,6 +1128,14 @@ export function createChatView(ctx) {
         }
       });
     });
+
+    // Pull trails for this session so the next turn can replay them synchronously.
+    const trailIds = (activeSession()?.messages || [])
+      .filter((message) => message.hasTrail && !trailCache.has(message.id))
+      .map((message) => message.id);
+    if (trailIds.length) {
+      Object.entries(await getTrails(trailIds)).forEach(([id, value]) => trailCache.set(id, value));
+    }
 
     const missing = [...ids].filter((id) => !imageFor(id));
     if (!missing.length) return;

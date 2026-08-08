@@ -24,7 +24,8 @@
 - `src/state.js` persists to `localStorage` under `venice_studio_v2` and migrates the
   old `venice_frontend_state_v1` key. It strips data URLs before writing and sheds old
   chats on quota errors.
-- `src/blobstore.js` keeps image bytes in IndexedDB; state only stores `{id, name}`.
+- `src/blobstore.js` keeps two IndexedDB stores (DB version 2): `images` for image
+  bytes and `trails` for agent tool trails. localStorage only ever holds ids and flags.
 
 ## Venice API facts worth remembering
 - Assistant text arrives in `delta.content`; chain-of-thought arrives separately in
@@ -50,9 +51,14 @@
 ## Agent loop
 - Rounds are capped at `MAX_TOOL_ROUNDS` (8) and tool text fed back is capped at
   `MAX_TOOL_TEXT` (6000 chars) so a long scrape cannot eat the context window.
-- The exact API trail (assistant `tool_calls` + `role: 'tool'` results) is stored on the
-  message as `apiTrail` and replayed verbatim on later turns. Reconstructing it from
-  rendered text would break multi-turn tool use.
+- The exact API trail (assistant `tool_calls` + `role: 'tool'` results) goes to the
+  IndexedDB `trails` store keyed by message id; the message keeps only `hasTrail`.
+  It is replayed verbatim on later turns — reconstructing it from rendered text would
+  break multi-turn tool use.
+- `trailCache` mirrors trails in memory because `buildApiMessages` is synchronous.
+  `hydrateMedia()` fills it when a session is opened, so anything that sends a turn
+  must hydrate first. The legacy inline `apiTrail` field is still read and is migrated
+  into IndexedDB once at boot.
 - Tool-call arguments can stream split across chunks; accumulate by `index`.
 - `generate_video` returns immediately and the UI polls the queue, so a three-minute
   render never blocks the loop.

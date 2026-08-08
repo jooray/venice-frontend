@@ -69,7 +69,7 @@ and one is selected automatically.
 | `src/studio.js` | Image, video, models, docs and settings views |
 | `src/api.js` | Venice API client |
 | `src/state.js` | Persisted state and helpers |
-| `src/blobstore.js` | IndexedDB store for image bytes |
+| `src/blobstore.js` | IndexedDB stores for image bytes and agent tool trails |
 | `src/catalog.js` | Live model catalogue helpers |
 | `src/markdown.js` | Streaming-safe Markdown renderer |
 | `src/pwa.js` | Service worker registration and update checks |
@@ -79,8 +79,8 @@ and one is selected automatically.
 
 - The key is stored in `localStorage` by design; turn that off in Settings if you would
   rather re-enter it each session.
-- Image bytes live in IndexedDB, so pasted screenshots survive a reload without filling
-  the localStorage quota.
+- Image bytes and agent tool trails live in IndexedDB, so pasted screenshots and long
+  research sessions survive a reload without filling the localStorage quota.
 - Web search and image attachment are disabled automatically for models that do not
   advertise support.
 - Uploads are sent as data URLs, so very large media can hit the API's payload limit.

@@ -5,7 +5,7 @@ import { escapeHtml } from './markdown.js';
 import { createChatView } from './chat.js';
 import { createStudio } from './studio.js';
 import { initPwa, checkForUpdate, applyUpdate, getCurrentVersion } from './pwa.js';
-import { pruneImages } from './blobstore.js';
+import { pruneImages, pruneTrails, putTrail } from './blobstore.js';
 
 const NAV = [
   { id: 'chat', label: 'Chat', icon: '<path d="M21 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>' },
@@ -434,7 +434,20 @@ async function init() {
     navigate('settings');
   }
 
-  // Drop image blobs that no chat references any more.
+  // One-time move of trails written inline by the previous build.
+  let migrated = 0;
+  for (const chat of state.history.agentChats) {
+    for (const message of chat.messages) {
+      if (!message.apiTrail?.length) continue;
+      await putTrail(message.id, message.apiTrail);
+      message.hasTrail = true;
+      delete message.apiTrail;
+      migrated += 1;
+    }
+  }
+  if (migrated) save();
+
+  // Drop image blobs and trails that nothing references any more.
   const keep = new Set();
   state.chat.attachments.forEach((item) => keep.add(item.id));
   state.history.chats.forEach((chat) => {
@@ -449,6 +462,9 @@ async function init() {
     });
   });
   pruneImages([...keep]);
+  pruneTrails(
+    state.history.agentChats.flatMap((chat) => chat.messages.filter((message) => message.hasTrail).map((message) => message.id))
+  );
 }
 
 if (typeof document !== 'undefined') {
