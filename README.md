@@ -4,6 +4,22 @@ An installable, chat-first front-end for the [Venice API](https://venice.ai). St
 HTML/CSS/ES modules, no build step, no backend — your API key stays in your browser and
 requests go straight to `api.venice.ai`.
 
+<!-- jooray-links:start -->
+### More from me
+
+**Related projects**
+
+- [venice-image](https://github.com/jooray/venice-image): generate images with the Venice API from the command line
+- [video-summarizer](https://github.com/jooray/video-summarizer): summarize video transcripts with the Venice API
+- [hermes-venice-model-switcher](https://github.com/jooray/hermes-venice-model-switcher): DIEM-aware model switcher for Hermes Agent on Venice
+- [venice-e2ee-proxy](https://github.com/jooray/venice-e2ee-proxy): local proxy adding end-to-end encryption to Venice requests
+- [hermes-firewall](https://github.com/jooray/hermes-firewall): prompt-injection gate for Hermes Agent
+
+**Full project showcase:** [Venice Tools in my project showcase](https://juraj.bednar.io/showcase/#AI-05), or [all my projects](https://juraj.bednar.io/showcase/).
+
+I write about building things on [my blog](https://juraj.bednar.io/en/blog-en/). I also wrote a cypherpunk novel, [Tamers of Entropy](https://tamersofentropy.net/), and there is a [trailer](https://tamersofentropy.net/#trailer).
+<!-- jooray-links:end -->
+
 ## What it does
 
 - **Chat** — streaming completions with live web search, inline source citations, a
